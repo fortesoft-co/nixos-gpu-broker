@@ -94,6 +94,9 @@ def serve(get, post):
 # breeze-tts: pid 100
 def breeze_get(h):
     b = world["breeze"]
+    if b.get("hang"):  # what a pre-load hook's own server does: its status waits on the load
+        violations.append("asked the requester for its own status")
+        return h.reply(503)
     h.reply(200, {"status": "ok", "loaded": b["loaded"], "busy": b["busy"], "idle_seconds": b["idle"]})
 
 
@@ -267,6 +270,12 @@ rc, out, err = broker("make-room", "--for", "nope", "--need", "1")
 check("unknown requester is a usage error", rc != 0 and "unknown service" in err, err)
 rc, out, err = broker("make-room", "--for", "comfyui")
 check("no need and no needMiB is a usage error", rc != 0 and "--need" in err, err)
+
+reset(comfy=8000)
+world["breeze"]["hang"] = True
+rc, out, err = broker("make-room", "--for", "breeze-tts")
+check("a requester is not asked for its own status (pre-load hooks)", rc == 0 and world["freed"] == [], f"{rc} {world['freed']}\n{err}")
+world["breeze"]["hang"] = False
 
 reset(comfy=8000)
 world["comfy"]["broken"] = True

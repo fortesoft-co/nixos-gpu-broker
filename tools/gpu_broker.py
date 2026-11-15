@@ -178,8 +178,12 @@ class Holder:
         return status == 200
 
 
-def survey(cfg):
-    """Every holder of the configured services, plus unmanaged processes."""
+def survey(cfg, skip=None):
+    """Every holder of the configured services, plus unmanaged processes.
+
+    skip names a service whose own state is not asked for: a requester
+    calling from a pre-load hook may be holding the very lock its status
+    endpoint needs, and its holders are never freed anyway."""
     procs = gpu_processes(cfg)
     by_unit = {}
     for pid in procs:
@@ -189,6 +193,8 @@ def survey(cfg):
     for name, svc in cfg["services"].items():
         pids = by_unit.get(svc["unit"], [])
         claimed.update(pids)
+        if name == skip:
+            continue
         try:
             if svc["kind"] == "llama-cpp":
                 holders += llama_holders(name, svc, pids, procs)
@@ -305,7 +311,8 @@ def make_room(cfg, args):
         if want is not None and mem["free"] >= want:
             log(f"{mem['free']} MiB free, {want} MiB wanted for {args.for_}: ok")
             return 0
-        holders, _ = survey(cfg)
+        # a llama-cpp requester's router is still asked, for its other models
+        holders, _ = survey(cfg, skip=None if svc["kind"] == "llama-cpp" else req_service)
         cands = [h for h in holders if not is_requester(h, req_service, req_model) and h.state != "unloaded"]
         idle = [h for h in order(cands) if not h.busy and h.name not in tried and h.mib > 0]
         busy = [h for h in cands if h.busy]

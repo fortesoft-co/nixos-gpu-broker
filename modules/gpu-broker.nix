@@ -28,6 +28,8 @@ let
           priority
           needMiB
           floorMiB
+          busyCommand
+          freeCommand
           ;
       }) cfg.services;
     }
@@ -42,6 +44,9 @@ let
   '';
 
   units = lib.mapAttrsToList (_: s: s.unit) cfg.services;
+  services = lib.attrValues cfg.services;
+  named = lib.mapAttrsToList (name: s: s // { inherit name; }) cfg.services;
+  isCustom = s: s.kind == "custom";
 in
 {
   imports = [ ./options.nix ];
@@ -75,8 +80,30 @@ in
           message = "cfg.gpu-broker: every service needs its own unit — one unit's processes cannot belong to two services";
         }
         {
-          assertion = lib.all (s: builtins.match "https?://.+" s.url != null) (lib.attrValues cfg.services);
+          assertion = lib.all (s: s.url == null || builtins.match "https?://.+" s.url != null) services;
           message = "cfg.gpu-broker: service urls must start with http:// or https://";
+        }
+        {
+          assertion = lib.all (s: isCustom s || s.url != null) services;
+          message = "cfg.gpu-broker: ${
+            lib.concatMapStringsSep ", " (s: s.name) (lib.filter (s: !isCustom s && s.url == null) named)
+          }: url is required for every kind but custom";
+        }
+        {
+          assertion = lib.all (s: isCustom s -> s.busyCommand != null && s.freeCommand != null) services;
+          message = "cfg.gpu-broker: ${
+            lib.concatMapStringsSep ", " (s: s.name) (
+              lib.filter (s: isCustom s && (s.busyCommand == null || s.freeCommand == null)) named
+            )
+          }: kind = \"custom\" needs busyCommand and freeCommand";
+        }
+        {
+          assertion = lib.all (s: !isCustom s -> s.busyCommand == null && s.freeCommand == null) services;
+          message = "cfg.gpu-broker: ${
+            lib.concatMapStringsSep ", " (s: s.name) (
+              lib.filter (s: !isCustom s && (s.busyCommand != null || s.freeCommand != null)) named
+            )
+          }: busyCommand and freeCommand are for kind = \"custom\" only";
         }
       ];
     })

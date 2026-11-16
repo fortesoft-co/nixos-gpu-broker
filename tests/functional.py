@@ -2,9 +2,9 @@
 """Hermetic make-room/status cycle: no GPU, no network, no root, no nix.
 
 A fake nvidia-smi and a fake /proc describe the processes holding the
-GPU; fake breeze-tts, comfyui and llama-cpp (router + one instance per
-model) servers answer the broker, and freeing through them shrinks the
-fake memory. Every scenario resets that world and checks what the broker
+GPU; fake breeze-tts, comfyui, llama-cpp (router + one instance per
+model) and ollama servers, and a custom service driven by commands,
+answer the broker, and freeing through them shrinks the fake memory. Every scenario resets that world and checks what the broker
 freed, in what order, and its exit code.
 """
 
@@ -165,10 +165,87 @@ def instance(mid):
     return get
 
 
+# ollama: one runner per loaded model, pid 400+i, found by its blob
+def ollama_unload(name):
+    m = world["ollama"][name]
+    world["freed"].append(f"ollama:{name}")
+    m["loaded"] = False
+    world["procs"].pop(m["pid"], None)
+    save()
+
+
+def ollama_finish(name):
+    """The model's request ends; an unload asked meanwhile happens now, as in Ollama."""
+    with lock:
+        m = world["ollama"][name]
+        m["busy"] = False
+        if m.get("pending"):
+            ollama_unload(name)
+
+
+def ollama_get(h):
+    if world.get("ollama_broken"):
+        return h.reply(500)
+    if h.path != "/api/ps":
+        return h.reply(404)
+    h.reply(200, {"models": [
+        {"name": n, "model": n, "size_vram": world["procs"][m["pid"]] * 1024 * 1024 - 300 * 1024 * 1024}
+        for n, m in world["ollama"].items() if m["loaded"]
+    ]})
+
+
+def ollama_post(h, body):
+    m = world["ollama"].get(body.get("model"))
+    if m is None:
+        return h.reply(404, {"error": "model not found"})
+    if h.path == "/api/show":
+        return h.reply(200, {"modelfile": f"# Modelfile\nFROM /blobs/{m['blob']}\nTEMPLATE x\n"})
+    if h.path == "/api/generate" and body.get("keep_alive") == 0 and "prompt" not in body:
+        if m["busy"]:
+            m["pending"] = True  # ollama waits for the model's requests
+        else:
+            ollama_unload(body["model"])
+        return h.reply(200, {"done": True, "done_reason": "unload"})
+    violations.append(f"ollama asked {h.path} {body}")
+    h.reply(400)
+
+
+# custom: pid 500, driven by the commands below, which report back here
+def custom_get(h):
+    h.reply(404)
+
+
+def custom_post(h, body):
+    c = world["custom"]
+    c["calls"].append(body)
+    if h.path == "/busy":
+        return h.reply(200, {"exit": c["exit"]})
+    if h.path == "/free":
+        if c["exit"] != 0:
+            violations.append("freed a custom service that was not idle")
+        world["freed"].append("custom")
+        world["procs"][500] = 0
+        save()
+        return h.reply(200, {"exit": 0})
+    h.reply(404)
+
+
+helper = os.path.join(tmp, "custom-helper")
+with open(helper, "w") as f:
+    f.write(f"""#!{sys.executable}
+import json, os, sys, urllib.request
+env = {{k: v for k, v in os.environ.items() if k.startswith("GPU_BROKER_")}}
+req = urllib.request.Request(os.environ["GPU_BROKER_URL"] + "/" + sys.argv[1], data=json.dumps(env).encode(), method="POST")
+sys.exit(json.load(urllib.request.urlopen(req))["exit"])
+""")
+os.chmod(helper, 0o755)
+
 BREEZE = serve(breeze_get, breeze_post)
 COMFY = serve(comfy_get, comfy_post)
 ROUTER = serve(router_get, router_post)
 PORTS = {mid: serve(instance(mid), lambda h, b: h.reply(404)) for mid in ("big", "small")}
+OLLAMA = serve(ollama_get, ollama_post)
+CUSTOM = serve(custom_get, custom_post)
 
 CONFIG = os.path.join(tmp, "config.json")
 with open(CONFIG, "w") as f:
@@ -179,16 +256,27 @@ with open(CONFIG, "w") as f:
             "llm": {"kind": "llama-cpp", "unit": "llama-cpp.service", "url": f"http://127.0.0.1:{ROUTER}", "priority": 300, "needMiB": None},
             "breeze-tts": {"kind": "breeze-tts", "unit": "breeze-tts.service", "url": f"http://127.0.0.1:{BREEZE}", "priority": 200, "needMiB": 3000},
             "comfyui": {"kind": "comfyui", "unit": "comfyui.service", "url": f"http://127.0.0.1:{COMFY}", "priority": 100, "needMiB": None, "floorMiB": 400},
+            "ollama": {"kind": "ollama", "unit": "ollama.service", "url": f"http://127.0.0.1:{OLLAMA}", "priority": 250, "needMiB": None},
+            "custom": {"kind": "custom", "unit": "custom.service", "url": f"http://127.0.0.1:{CUSTOM}", "priority": 50, "needMiB": None,
+                       "busyCommand": f"{helper} busy", "freeCommand": f"{helper} free"},
         },
     }, f)
 
 
 def reset(breeze=2900, breeze_busy=False, breeze_loaded=True, comfy=8000, comfy_busy=False,
-          big=None, big_busy=False, small=None, small_state="loaded", desktop=600):
-    """Fresh world. big/small are llama models' MiB, None = not loaded."""
+          big=None, big_busy=False, small=None, small_state="loaded", desktop=600,
+          oa=None, oa_busy=False, ob=None, custom=None, custom_exit=0):
+    """Fresh world. big/small are llama models', oa/ob ollama models' and
+    custom the custom service's MiB; None = not loaded."""
     world.clear()
     world.update(procs={}, freed=[], breeze={"loaded": breeze_loaded, "busy": breeze_busy, "idle": 60},
-                 comfy={"busy": comfy_busy}, llama={})
+                 comfy={"busy": comfy_busy}, llama={}, ollama={}, custom={"exit": custom_exit, "calls": []})
+    for i, (name, mib, busy) in enumerate((("a", oa, oa_busy), ("b", ob, False))):
+        world["ollama"][name] = {"loaded": mib is not None, "busy": busy, "pid": 400 + i, "blob": f"sha256-{name}"}
+        if mib is not None:
+            set_proc(400 + i, "ollama.service", mib, ["llama-server", "--model", f"/blobs/sha256-{name}", "--port", str(41000 + i)])
+    if custom is not None:
+        set_proc(500, "custom.service", custom)
     set_proc(100, "breeze-tts.service", breeze)
     set_proc(200, "comfyui.service", comfy)
     set_proc(900, "app-desktop.scope", desktop)
@@ -289,6 +377,47 @@ reset(comfy=8000)
 world["comfy"]["broken"] = True
 rc, out, err = broker("make-room", "--for", "llm:big", "--need", "16000", "--timeout", "1")
 check("a service whose busy state cannot be read is never freed", "comfyui" not in world["freed"], str(world["freed"]))
+
+# ── ollama ──
+# used = 2900 + 8000 + 600 = 11500 without them
+scenario("ollama models are freed one at a time, lowest priority first", 0, ["comfyui", "breeze-tts", "ollama:a"],
+         "make-room", "--for", "llm:big", "--need", "15000", oa=6000, ob=5000)
+scenario("an ollama requester frees its other models, never its own", 0, ["comfyui", "breeze-tts", "ollama:b"],
+         "make-room", "--for", "ollama:a", "--need", "13000", oa=6000, ob=5000)
+reset(big=6000, oa=6000)
+rc, out, err = broker("status", "--json")
+names = {h["name"]: h for h in json.loads(out)["holders"]}
+check("status shows an ollama model with its runner's memory", names.get("ollama:a", {}).get("mib") == 6000, str(names))
+
+reset(comfy=400, breeze=17, breeze_loaded=False, oa=20000, oa_busy=True)
+timer = threading.Timer(3.0, lambda: ollama_finish("a"))
+timer.start()
+rc, out, err = broker("make-room", "--for", "llm:big", "--need", "20000", "--timeout", "15")
+timer.join()
+check("a busy ollama model lets go once its request ends: exit 0", rc == 0, f"got {rc}\n{err}")
+check("a busy ollama model lets go once its request ends: freed after, not during", world["freed"] == ["ollama:a"], f"{world['freed']}\n{err}")
+check("a busy ollama model is reported as waited on", "still in use" in err, err)
+
+scenario("an ollama model busy past the timeout: exit 3, nothing interrupted", 3, [],
+         "make-room", "--for", "llm:big", "--need", "20000", comfy=400, breeze=17, breeze_loaded=False, oa=20000, oa_busy=True)
+
+reset(comfy=400, breeze=17, breeze_loaded=False, oa=20000)
+world["ollama_broken"] = True
+rc, out, err = broker("make-room", "--for", "llm:big", "--need", "20000", "--timeout", "1")
+check("ollama whose state cannot be read counts as busy: waited on (exit 3), not given up on (2)", rc == 3, f"got {rc}\n{err}")
+check("ollama whose state cannot be read is never freed", world["freed"] == [], str(world["freed"]))
+
+# ── custom ──
+scenario("an idle custom service is freed, lowest priority first", 0, ["custom"],
+         "make-room", "--for", "llm:big", "--need", "11000", custom=3000)
+calls = world["custom"]["calls"]
+check("custom commands get the service, its url and its memory",
+      bool(calls) and calls[-1].get("GPU_BROKER_SERVICE") == "custom" and calls[-1].get("GPU_BROKER_MIB") == "3000"
+      and calls[-1].get("GPU_BROKER_URL", "").endswith(str(CUSTOM)), str(calls))
+scenario("a busy custom service (exit 1) is not freed", 0, ["comfyui"],
+         "make-room", "--for", "llm:big", "--need", "11000", custom=3000, custom_exit=1)
+scenario("a custom busy check that fails (exit 7) counts as busy", 0, ["comfyui"],
+         "make-room", "--for", "llm:big", "--need", "11000", custom=3000, custom_exit=7)
 
 check("the router was never asked anything that loads a model, and no busy model was unloaded",
       not violations, "; ".join(violations))

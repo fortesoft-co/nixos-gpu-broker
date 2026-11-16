@@ -10,13 +10,16 @@ let
         kind = mkOption {
           type = types.enum [
             "llama-cpp"
+            "ollama"
             "comfyui"
             "breeze-tts"
+            "custom"
           ];
           description = ''
             How the broker talks to this service: how it tells busy from
-            idle and how it asks it to free memory. llama-cpp is the
-            router mode of llama-server, freed one model at a time.
+            idle and how it asks it to free memory. llama-cpp (router
+            mode of llama-server) and ollama are freed one model at a
+            time. custom is driven by busyCommand and freeCommand.
           '';
         };
         unit = mkOption {
@@ -26,9 +29,40 @@ let
           description = "The systemd unit whose processes are this service's GPU memory.";
         };
         url = mkOption {
-          type = types.str;
+          type = types.nullOr types.str;
+          default = null;
           example = "http://127.0.0.1:8080";
-          description = "Base URL of the service's HTTP API, reachable from wherever gpu-broker runs.";
+          description = ''
+            Base URL of the service's HTTP API, reachable from wherever
+            gpu-broker runs. Required for every kind but custom, whose
+            commands get it as GPU_BROKER_URL when set.
+          '';
+        };
+        busyCommand = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          example = lib.literalExpression ''"''${pkgs.curl}/bin/curl -fs http://127.0.0.1:7860/idle"'';
+          description = ''
+            kind = "custom" only, and required there: tells whether the
+            service is busy. Exit 0 idle, 1 busy; any other exit, or no
+            answer within 10 s, counts as busy.
+
+            Run through /bin/sh as whoever runs gpu-broker (a service's
+            pre-load hook, a user's script), with GPU_BROKER_SERVICE,
+            GPU_BROKER_URL and GPU_BROKER_MIB set. PATH may be minimal:
+            use absolute paths.
+          '';
+        };
+        freeCommand = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = ''
+            kind = "custom" only, and required there: asks the service to
+            free its memory. Exit 0 means asked; whether memory actually
+            went is read from the GPU. Run like busyCommand, and as any
+            caller of gpu-broker: a command that only root may run fails
+            for everyone else.
+          '';
         };
         priority = mkOption {
           type = types.int;

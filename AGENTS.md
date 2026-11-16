@@ -39,7 +39,10 @@ tests/                  functional.sh (hermetic cycle against fakes) and
 1. **Never interrupt a busy service.** Busy holders are waited on,
    never freed; when busy cannot be determined, the holder counts as
    busy. A new kind must have a reliable busy signal before it has a
-   free action.
+   free action — or a free the service itself holds back until its
+   work is done (ollama), so that asking a busy holder cannot cut
+   anything short. A custom kind's busy signal is its user's command;
+   a failing command counts as busy.
 2. **Never cause a load while looking.** Inspecting a service must not
    change its state — e.g. llama-server's router loads any model a
    request names, so busy checks go to the model's instance directly.

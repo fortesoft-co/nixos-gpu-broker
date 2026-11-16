@@ -18,10 +18,41 @@ same memory twice.
 | `llama-cpp` (router mode) | a model is loading, or a slot of a loaded model is processing — asked of the model's instance directly, never through the router, which would load it | `POST /models/unload`, one model at a time |
 | `comfyui` | `GET /queue` has running or pending work | `POST /free` (applied between jobs) |
 | `breeze-tts` | `GET /health` says `busy` | `POST /v1/unload` (refuses with 409 while busy) |
+| `ollama` | not reported by Ollama — see below | `keep_alive: 0` to `POST /api/generate`, one model at a time |
+| `custom` | your `busyCommand` exits non-zero | your `freeCommand` |
 
 A GPU process belongs to a service by its systemd unit (from
 `/proc/<pid>/cgroup`). Processes outside every configured unit — the
-desktop, browsers — are reported by `status` and never touched.
+desktop, browsers — are reported by `status` and never touched. A
+service whose state cannot be read while it holds memory counts as busy.
+
+**Ollama** does not say whether a model is processing, so the broker
+asks every loaded model to unload. That is safe because Ollama holds an
+unload back until the model's requests are done: a model still holding
+its memory once `settleSeconds` is up is treated as busy and waited on.
+The catch is that it unloads once its requests end even if the room is
+no longer needed by then. Ollama has no pre-load hook, so it gives room
+rather than asking for it.
+
+**Custom** entries cover anything else:
+
+```nix
+services.my-service = {
+  kind = "custom";
+  priority = 150;
+  busyCommand = "${pkgs.curl}/bin/curl -fs http://127.0.0.1:9000/idle";  # exit 0 idle, 1 busy
+  freeCommand = "${pkgs.curl}/bin/curl -fsX POST http://127.0.0.1:9000/unload";
+};
+```
+
+`busyCommand`: exit 0 idle, 1 busy; anything else, or no answer within
+10 s, counts as busy. `freeCommand`: exit 0 means asked; whether memory
+actually went is read from the GPU. Both run through `/bin/sh` with
+`GPU_BROKER_SERVICE`, `GPU_BROKER_URL` (when `url` is set) and
+`GPU_BROKER_MIB` in the environment — and as **whoever runs
+gpu-broker**: a service's pre-load hook, a user's script. Use absolute
+paths, and only commands every caller may run (`systemctl stop` works
+for root callers only).
 
 ## Usage
 
@@ -42,6 +73,7 @@ desktop, browsers — are reported by `status` and never touched.
       llama-cpp = { kind = "llama-cpp"; url = "http://127.0.0.1:8080"; priority = 300; };
       breeze-tts = { kind = "breeze-tts"; url = "http://127.0.0.1:1923"; priority = 200; needMiB = 3072; };
       comfyui = { kind = "comfyui"; url = "http://127.0.0.1:8188"; priority = 100; };
+      ollama = { kind = "ollama"; url = "http://127.0.0.1:11434"; priority = 250; };
     };
   };
 }
@@ -61,7 +93,8 @@ gpu-broker make-room --for llama-cpp:<model> --all  # every idle holder but the 
 ```
 
 The requester's own holders are never freed, except the *other* models
-of a `llama-cpp` requester, which are candidates like anything else.
+of a `llama-cpp` or `ollama` requester, which are candidates like
+anything else.
 
 Exit codes: `0` room made (or already there), `1` usage or config error,
 `2` not enough memory and nothing idle left to free, `3` timed out

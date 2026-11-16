@@ -40,6 +40,7 @@ in {
     (ok (config.services.speech.unit == \"speech.service\") \"unit defaults to <name>.service\")
     (ok (config.services.router.unit == \"example-router.service\") \"unit override\")
     (ok (config.services.speech.needMiB == 3000 && config.services.images.needMiB == null) \"needMiB\")
+    (ok (config.services.images.floorMiB == 0) \"floorMiB defaults to 0\")
     (ok (config.marginMiB == 512 && config.timeoutSeconds == 120 && config.settleSeconds == 15 && config.gpu == 0) \"defaults\")
     (ok (config.lockFile == \"/run/gpu-broker/lock\") \"lock file\")
     (ok (lib.hasSuffix \"/bin/gpu-broker\" good.config.cfg.gpu-broker.command) \"command is the CLI\")

@@ -20,9 +20,11 @@ config (JSON, written by the NixOS module):
   timeoutSeconds  how long make-room waits on busy holders
   settleSeconds   how long a free is given to show up in nvidia-smi
   lockFile        path of the serialising lock
-  services.<name> {kind, unit, url, priority, needMiB}
+  services.<name> {kind, unit, url, priority, needMiB, floorMiB}
                   kind: llama-cpp | comfyui | breeze-tts
                   priority: higher keeps its memory longer
+                  floorMiB: what a holder keeps however idle (a CUDA
+                  context); a holder at or below it is not asked
 
 holders: nvidia-smi compute processes, mapped to a service by the
 systemd unit in /proc/<pid>/cgroup. Processes outside every configured
@@ -283,13 +285,17 @@ def order(holders):
     )
 
 
+def floor_of(h):
+    return h.svc.get("floorMiB") or 0
+
+
 def settle(cfg, h):
     """Give a free time to show up: the holder's processes shrink or go away."""
     deadline = time.monotonic() + cfg["settleSeconds"]
     while time.monotonic() < deadline:
         procs = gpu_processes(cfg)
         now = sum(procs.get(p, 0) for p in h.pids)
-        if now <= h.mib // 2:
+        if now <= max(h.mib // 2, floor_of(h)):
             return now
         time.sleep(0.5)
     return sum(gpu_processes(cfg).get(p, 0) for p in h.pids)
@@ -314,7 +320,7 @@ def make_room(cfg, args):
         # a llama-cpp requester's router is still asked, for its other models
         holders, _ = survey(cfg, skip=None if svc["kind"] == "llama-cpp" else req_service)
         cands = [h for h in holders if not is_requester(h, req_service, req_model) and h.state != "unloaded"]
-        idle = [h for h in order(cands) if not h.busy and h.name not in tried and h.mib > 0]
+        idle = [h for h in order(cands) if not h.busy and h.name not in tried and h.mib > floor_of(h)]
         busy = [h for h in cands if h.busy]
 
         for h in idle:

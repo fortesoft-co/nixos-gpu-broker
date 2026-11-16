@@ -39,6 +39,17 @@ let
             never interrupted, whatever their priority.
           '';
         };
+        floorMiB = mkOption {
+          type = types.ints.unsigned;
+          default = 0;
+          example = 400;
+          description = ''
+            Memory this service keeps however idle it is, e.g. a CUDA
+            context its free call never releases. A holder at or below
+            it is not asked to free, and a free counts as done once the
+            holder is down to it.
+          '';
+        };
         needMiB = mkOption {
           type = types.nullOr types.ints.positive;
           default = null;

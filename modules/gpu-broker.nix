@@ -27,6 +27,7 @@ let
           url
           priority
           needMiB
+          floorMiB
           ;
       }) cfg.services;
     }

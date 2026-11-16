@@ -49,7 +49,9 @@ desktop, browsers — are reported by `status` and never touched.
 
 `priority`: higher keeps its memory longer. `unit` defaults to
 `<name>.service`. `needMiB` is what a service asks for when it calls
-`make-room` without `--need` (from a pre-load hook, say).
+`make-room` without `--need` (from a pre-load hook, say). `floorMiB` is
+what a service keeps however idle it is — ComfyUI's CUDA context, for
+one — so the broker does not ask it to free what it cannot.
 
 ```
 gpu-broker status                                   # who holds what, busy or idle

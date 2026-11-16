@@ -178,7 +178,7 @@ with open(CONFIG, "w") as f:
         "services": {
             "llm": {"kind": "llama-cpp", "unit": "llama-cpp.service", "url": f"http://127.0.0.1:{ROUTER}", "priority": 300, "needMiB": None},
             "breeze-tts": {"kind": "breeze-tts", "unit": "breeze-tts.service", "url": f"http://127.0.0.1:{BREEZE}", "priority": 200, "needMiB": 3000},
-            "comfyui": {"kind": "comfyui", "unit": "comfyui.service", "url": f"http://127.0.0.1:{COMFY}", "priority": 100, "needMiB": None},
+            "comfyui": {"kind": "comfyui", "unit": "comfyui.service", "url": f"http://127.0.0.1:{COMFY}", "priority": 100, "needMiB": None, "floorMiB": 400},
         },
     }, f)
 
@@ -270,6 +270,14 @@ rc, out, err = broker("make-room", "--for", "nope", "--need", "1")
 check("unknown requester is a usage error", rc != 0 and "unknown service" in err, err)
 rc, out, err = broker("make-room", "--for", "comfyui")
 check("no need and no needMiB is a usage error", rc != 0 and "--need" in err, err)
+
+scenario("a holder at its floor is not asked", 0, ["breeze-tts"],
+         "make-room", "--for", "llm:big", "--need", "21000", comfy=400)
+reset(comfy=8000)
+import time as _t
+_t0 = _t.monotonic()
+broker("make-room", "--for", "llm:big", "--need", "16000")
+check("a free down to the floor settles at once", _t.monotonic() - _t0 < 1.5, f"{_t.monotonic() - _t0:.1f} s")
 
 reset(comfy=8000)
 world["breeze"]["hang"] = True

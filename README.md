@@ -19,6 +19,7 @@ same memory twice.
 | `comfyui` | `GET /queue` has running or pending work | `POST /free` (applied between jobs) |
 | `breeze-tts` | `GET /health` says `busy` | `POST /v1/unload` (refuses with 409 while busy) |
 | `ollama` | not reported by Ollama — see below | `keep_alive: 0` to `POST /api/generate`, one model at a time |
+| `nixos-llm` (its router) | no loaded model is idle (`GET /router/status`) | `POST /router/free` with the MiB still missing |
 | `custom` | your `busyCommand` exits non-zero | your `freeCommand` |
 
 A GPU process belongs to a service by its systemd unit (from
@@ -33,6 +34,20 @@ its memory once `settleSeconds` is up is treated as busy and waited on.
 The catch is that it unloads once its requests end even if the room is
 no longer needed by then. Ollama has no pre-load hook, so it gives room
 rather than asking for it.
+
+**nixos-llm** is the [nixos-llm](https://github.com/fortesoft-co/nixos-llm)
+router with every provider behind it, as one holder: list it *in place
+of* entries for its providers. Its memory is that of its providers'
+units, which the router names in `/router/status` (`unit` is the
+router's own, which holds none). It counts as busy only while none of
+its loaded models is idle, so an idle model beside a busy one can still
+go. A free asks for what is still missing; the router picks which
+models go, by its own model priorities and then least recently used,
+and never a busy one.
+
+```nix
+services.llm = { kind = "nixos-llm"; url = "http://127.0.0.1:8081"; priority = 280; };
+```
 
 **Custom** entries cover anything else:
 

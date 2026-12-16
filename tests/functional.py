@@ -210,6 +210,40 @@ def ollama_post(h, body):
     h.reply(400)
 
 
+# nixos-llm router: models on two provider units, pid 600+i; frees idle
+# models in its own order (the order they are listed) until mib are gone
+def nx_get(h):
+    if world.get("nx_broken"):
+        return h.reply(500)
+    if h.path != "/router/status":
+        violations.append(f"nixos-llm router asked GET {h.path}")
+        return h.reply(404)
+    rows = [{"name": n, "provider": m["unit"].split(".")[0], "unit": m["unit"],
+             "state": "loaded" if m["pid"] in world["procs"] else "unloaded",
+             "busy": m["busy"], "heldMiB": world["procs"].get(m["pid"], 0), "priority": 0, "lastUsed": None}
+            for n, m in world["nx"].items()]
+    h.reply(200, {"busy": any(r["busy"] for r in rows), "heldMiB": sum(r["heldMiB"] for r in rows), "models": rows})
+
+
+def nx_post(h, body):
+    if h.path != "/router/free" or not isinstance(body.get("mib"), int):
+        return h.reply(400)
+    world["nx_asked"].append(body["mib"])
+    if world["nx_hold"] > 0:  # a load holds the room: nothing this time
+        world["nx_hold"] -= 1
+        return h.reply(200, {"freedMiB": 0, "remainingMiB": body["mib"]})
+    freed = 0
+    for n, m in world["nx"].items():
+        if freed >= body["mib"]:
+            break
+        if m["busy"] or m["pid"] not in world["procs"]:
+            continue
+        freed += world["procs"].pop(m["pid"])
+        world["freed"].append(f"nx:{n}")
+    save()
+    h.reply(200, {"freedMiB": freed, "remainingMiB": max(0, body["mib"] - freed)})
+
+
 # custom: pid 500, driven by the commands below, which report back here
 def custom_get(h):
     h.reply(404)
@@ -245,6 +279,7 @@ COMFY = serve(comfy_get, comfy_post)
 ROUTER = serve(router_get, router_post)
 PORTS = {mid: serve(instance(mid), lambda h, b: h.reply(404)) for mid in ("big", "small")}
 OLLAMA = serve(ollama_get, ollama_post)
+NX = serve(nx_get, nx_post)
 CUSTOM = serve(custom_get, custom_post)
 
 CONFIG = os.path.join(tmp, "config.json")
@@ -257,6 +292,7 @@ with open(CONFIG, "w") as f:
             "breeze-tts": {"kind": "breeze-tts", "unit": "breeze-tts.service", "url": f"http://127.0.0.1:{BREEZE}", "priority": 200, "needMiB": 3000},
             "comfyui": {"kind": "comfyui", "unit": "comfyui.service", "url": f"http://127.0.0.1:{COMFY}", "priority": 100, "needMiB": None, "floorMiB": 400},
             "ollama": {"kind": "ollama", "unit": "ollama.service", "url": f"http://127.0.0.1:{OLLAMA}", "priority": 250, "needMiB": None},
+            "router": {"kind": "nixos-llm", "unit": "llm-router.service", "url": f"http://127.0.0.1:{NX}", "priority": 280, "needMiB": None},
             "custom": {"kind": "custom", "unit": "custom.service", "url": f"http://127.0.0.1:{CUSTOM}", "priority": 50, "needMiB": None,
                        "busyCommand": f"{helper} busy", "freeCommand": f"{helper} free"},
         },
@@ -265,12 +301,18 @@ with open(CONFIG, "w") as f:
 
 def reset(breeze=2900, breeze_busy=False, breeze_loaded=True, comfy=8000, comfy_busy=False,
           big=None, big_busy=False, small=None, small_state="loaded", desktop=600,
-          oa=None, oa_busy=False, ob=None, custom=None, custom_exit=0):
+          oa=None, oa_busy=False, ob=None, custom=None, custom_exit=0, nx=None):
     """Fresh world. big/small are llama models', oa/ob ollama models' and
     custom the custom service's MiB; None = not loaded."""
     world.clear()
     world.update(procs={}, freed=[], breeze={"loaded": breeze_loaded, "busy": breeze_busy, "idle": 60},
-                 comfy={"busy": comfy_busy}, llama={}, ollama={}, custom={"exit": custom_exit, "calls": []})
+                 comfy={"busy": comfy_busy}, llama={}, ollama={}, custom={"exit": custom_exit, "calls": []},
+                 nx={}, nx_asked=[], nx_hold=0)
+    # nx: {model: (mib, busy)}, the first on one provider unit, the rest on another
+    for i, (n, (mib, busy)) in enumerate((nx or {}).items()):
+        unit = "nx-one.service" if i == 0 else "nx-two.service"
+        world["nx"][n] = {"unit": unit, "busy": busy, "pid": 600 + i}
+        set_proc(600 + i, unit, mib)
     for i, (name, mib, busy) in enumerate((("a", oa, oa_busy), ("b", ob, False))):
         world["ollama"][name] = {"loaded": mib is not None, "busy": busy, "pid": 400 + i, "blob": f"sha256-{name}"}
         if mib is not None:
@@ -418,6 +460,35 @@ scenario("a busy custom service (exit 1) is not freed", 0, ["comfyui"],
          "make-room", "--for", "llm:big", "--need", "11000", custom=3000, custom_exit=1)
 scenario("a custom busy check that fails (exit 7) counts as busy", 0, ["comfyui"],
          "make-room", "--for", "llm:big", "--need", "11000", custom=3000, custom_exit=7)
+
+# ── nixos-llm ──
+# used = 2900 + 8000 + 600 + its models; total 24000
+scenario("nixos-llm frees only what is missing, in the router's order", 0, ["comfyui", "nx:a"],
+         "make-room", "--for", "breeze-tts", "--need", "9000", nx={"a": (6000, False), "b": (5000, False)})
+check("nixos-llm is asked for the shortfall", world["nx_asked"] == [400], str(world["nx_asked"]))
+scenario("nixos-llm: an idle model beside a busy one is freed, the busy one never", 3, ["comfyui", "nx:b"],
+         "make-room", "--for", "breeze-tts", "--need", "15000", nx={"a": (6000, True), "b": (5000, False)})
+scenario("nixos-llm: only busy models: waited on", 3, ["comfyui"],
+         "make-room", "--for", "breeze-tts", "--need", "15000", nx={"a": (6000, True)})
+scenario("nixos-llm in --all: every idle model goes, done at once", 0, ["comfyui", "nx:a", "nx:b"],
+         "make-room", "--for", "breeze-tts", "--all", nx={"a": (6000, False), "b": (5000, False)})
+scenario("nixos-llm as requester: everything else goes, its models stay", 0, ["comfyui", "breeze-tts"],
+         "make-room", "--for", "router", "--all", nx={"a": (6000, False)})
+reset(nx={"a": (6000, False), "b": (5000, False)})
+world["nx_hold"] = 1
+rc, out, err = broker("make-room", "--for", "breeze-tts", "--need", "9000", "--timeout", "10")
+check("nixos-llm freeing nothing (a load holds the room) is asked again", rc == 0 and world["freed"] == ["comfyui", "nx:a"] and len(world["nx_asked"]) == 2,
+      f"{rc} {world['freed']} {world['nx_asked']}\n{err}")
+reset(nx={"a": (6000, False), "b": (5000, False)})
+rc, out, err = broker("status", "--json")
+st = json.loads(out)
+names = {h["name"]: h for h in st["holders"]}
+check("status: nixos-llm is one holder with its providers' memory", names.get("router", {}).get("mib") == 11000 and not names["router"]["busy"], str(names))
+check("status: the providers' processes are not unmanaged", [u["pid"] for u in st["unmanaged"]] == [900], str(st["unmanaged"]))
+reset(nx={"a": (6000, False)})
+world["nx_broken"] = True
+rc, out, err = broker("make-room", "--for", "breeze-tts", "--need", "9000", "--timeout", "1")
+check("nixos-llm whose status cannot be read is never freed", not any(f.startswith("nx:") for f in world["freed"]) and "unreadable" in err, f"{world['freed']}\n{err}")
 
 check("the router was never asked anything that loads a model, and no busy model was unloaded",
       not violations, "; ".join(violations))

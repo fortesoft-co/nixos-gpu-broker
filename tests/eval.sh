@@ -24,6 +24,7 @@ let
           services.speech = { kind = \"breeze-tts\"; url = \"http://127.0.0.1:9002\"; priority = 200; needMiB = 3000; };
           services.images = { kind = \"comfyui\"; url = \"http://127.0.0.1:9003\"; priority = 100; };
           services.chat = { kind = \"ollama\"; url = \"http://127.0.0.1:9004\"; priority = 250; };
+          services.llm = { kind = \"nixos-llm\"; url = \"http://127.0.0.1:9005\"; priority = 280; };
           services.other = { kind = \"custom\"; priority = 50; busyCommand = \"/bin/true\"; freeCommand = \"/bin/true\"; };
         };
       }
@@ -55,6 +56,7 @@ in {
     (ok (lib.any (lib.hasInfix \"http://\") (failing badUrl)) \"a url without a scheme must fail\")
     (ok (config.services.other.url == null && config.services.other.busyCommand == \"/bin/true\") \"custom renders its commands, no url\")
     (ok (config.services.chat.kind == \"ollama\" && config.services.chat.busyCommand == null) \"ollama renders\")
+    (ok (config.services.llm.kind == \"nixos-llm\" && config.services.llm.url == \"http://127.0.0.1:9005\") \"nixos-llm renders\")
     (ok (lib.any (lib.hasInfix \"chat: url is required\") (failing noUrl)) \"a non-custom service without url must fail\")
     (ok (lib.any (lib.hasInfix \"other: kind\") (failing customNoCmd)) \"custom without both commands must fail\")
     (ok (lib.any (lib.hasInfix \"images: busyCommand\") (failing cmdOnHttp)) \"commands on a non-custom kind must fail\")

@@ -22,7 +22,8 @@ config (JSON, written by the NixOS module):
   lockFile        path of the serialising lock
   services.<name> {kind, unit, url, priority, needMiB, floorMiB,
                    busyCommand, freeCommand}
-                  kind: llama-cpp | ollama | comfyui | breeze-tts | custom
+                  kind: llama-cpp | ollama | comfyui | breeze-tts |
+                        nixos-llm | custom
                   priority: higher keeps its memory longer
                   floorMiB: what a holder keeps however idle (a CUDA
                   context); a holder at or below it is not asked
@@ -52,6 +53,17 @@ kinds:
               Ollama defers until the model's requests are done. A model
               still holding its memory once the settle time is up is
               therefore busy, and waited on like any busy holder
+  nixos-llm   one holder: the nixos-llm router and every provider behind
+              it. GET /router/status lists its models with their
+              provider's unit; the holder is the GPU memory of those
+              units (the router's own unit holds none). Busy only while
+              nothing in it can be freed, i.e. no loaded model is idle:
+              an idle model beside a busy one is still given up. Freed
+              with POST /router/free {mib: what is still missing}: the
+              router frees its idle models in its own order (its model
+              priorities, then least recently used) and never a busy
+              one. A free that gets nothing (a load under way holds the
+              router's room) is asked again, like waiting on a busy holder
   custom      one holder. busyCommand decides busy: exit 0 idle, 1 busy,
               anything else (or no answer in 10 s) busy too; freed with
               freeCommand, exit 0 = asked. Both run through /bin/sh as
@@ -157,13 +169,13 @@ def flag_value(args, flag):
 # ── HTTP ──
 
 
-def http(method, url, body=None):
+def http(method, url, body=None, timeout=HTTP_TIMEOUT):
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(url, data=data, method=method)
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             raw = r.read()
             return r.status, (json.loads(raw) if raw else None)
     except urllib.error.HTTPError as e:
@@ -200,13 +212,23 @@ class Holder:
         self.busy = False
         self.idle_seconds = None
         self.state = None
+        self.target = None  # what it should be down to after a partial free
+
 
     @property
     def name(self):
         return f"{self.service}:{self.model}" if self.model else self.service
 
-    def free(self):
+    def free(self, cfg, missing):
+        """Ask the holder to let go; missing is the MiB still wanted."""
         kind, url = self.svc["kind"], (self.svc.get("url") or "").rstrip("/")
+        if kind == "nixos-llm":
+            # the router waits for each freed model to leave the GPU before
+            # answering, so this may take a while
+            status, doc = http("POST", f"{url}/router/free", {"mib": max(1, int(missing))}, timeout=cfg["timeoutSeconds"])
+            freed = (doc or {}).get("freedMiB", 0) if status == 200 and isinstance(doc, dict) else 0
+            self.target = max(0, self.mib - freed)
+            return freed > 0
         if kind == "custom":
             return run_command(self, self.svc["freeCommand"]) == 0
         if kind == "breeze-tts":
@@ -259,6 +281,12 @@ def survey(cfg, skip=None):
             if svc["kind"] == "ollama":
                 holders += ollama_holders(name, svc, pids, procs)
                 continue
+            if svc["kind"] == "nixos-llm":
+                h = nixos_llm_holder(name, svc, by_unit, procs, cfg)
+                claimed.update(h.pids)
+                if h.pids:
+                    holders.append(h)
+                continue
             h = Holder(name, svc, pids=pids)
             h.mib = sum(procs[p] for p in pids)
             if not pids:
@@ -285,6 +313,9 @@ def survey(cfg, skip=None):
             holders.append(h)
         except (OSError, ValueError) as e:
             # cannot be asked, and is not guessed at: whatever it holds counts as busy
+            if svc["kind"] == "nixos-llm":
+                # its memory is in its providers' units, which only it can name
+                log(f"{name}: state unreadable ({e}), its providers' memory counts as unmanaged")
             if pids:
                 log(f"{name}: state unreadable ({e}), counted as busy")
                 h = Holder(name, svc, pids=pids)
@@ -322,6 +353,28 @@ def llama_holders(name, svc, pids, procs):
                 h.busy = True  # cannot tell, so do not touch it
         out.append(h)
     return out
+
+
+def nixos_llm_holder(name, svc, by_unit, procs, cfg):
+    url = svc["url"].rstrip("/")
+    code, st = http("GET", f"{url}/router/status")
+    if code != 200 or not isinstance(st, dict):
+        raise ValueError(f"GET /router/status answered {code}")
+    models = st.get("models") or []
+    units = sorted({m["unit"] for m in models if m.get("unit")})
+    others = {s["unit"]: n for n, s in cfg["services"].items() if n != name}
+    for u in units:
+        if u in others:
+            log(f"{name}: {u} is also service {others[u]}'s unit; list the router in place of its providers")
+    h = Holder(name, svc, pids=[p for u in units for p in by_unit.get(u, [])])
+    h.mib = sum(procs[p] for p in h.pids)
+    h.state = "loaded" if any(m.get("state") in ("loaded", "loading") for m in models) else "unloaded"
+    freeable = [m for m in models if m.get("state") == "loaded" and not m.get("busy")]
+    h.busy = not freeable
+    used = [m["lastUsed"] for m in freeable if m.get("lastUsed")]
+    if used:
+        h.idle_seconds = int(time.time() - max(used))
+    return h
 
 
 def ollama_holders(name, svc, pids, procs):
@@ -396,6 +449,8 @@ def settle(cfg, h):
 
 
 def settled(h, now):
+    if h.target is not None:  # a partial free: down to what was left in it
+        return now <= max(h.target, floor_of(h))
     return now <= max(h.mib // 2, floor_of(h))
 
 
@@ -425,10 +480,18 @@ def make_room(cfg, args):
         busy = [h for h in cands if h.busy]
 
         for h in idle:
-            if want is not None and gpu_memory(cfg)["free"] >= want:
+            free_now = gpu_memory(cfg)["free"]
+            if want is not None and free_now >= want:
                 break
             tried.add(h.name)
-            if h.free():
+            freed = h.free(cfg, h.mib if want is None else want - free_now)
+            if h.svc["kind"] == "nixos-llm":
+                # one holder for many models: whatever is left in it (busy
+                # models, or a load holding its room) is looked at again
+                # next round, and waited on like any busy holder
+                tried.discard(h.name)
+                busy.append(h)
+            if freed:
                 left = settle(cfg, h)
                 if h.svc["kind"] == "ollama" and not settled(h, left):
                     deferred.add(h.name)
@@ -436,6 +499,8 @@ def make_room(cfg, args):
                     log(f"{h.name} still in use: it lets go once its requests are done")
                 else:
                     log(f"freed {h.name} (priority {h.svc['priority']}): {h.mib} -> {left} MiB")
+            elif h.svc["kind"] == "nixos-llm":
+                log(f"{h.name} freed nothing yet (a load holds its room, or its model turned busy), asked again")
             else:
                 log(f"{h.name} declined (busy), skipped")
 

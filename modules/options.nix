@@ -13,20 +13,27 @@ let
             "ollama"
             "comfyui"
             "breeze-tts"
+            "nixos-llm"
             "custom"
           ];
           description = ''
             How the broker talks to this service: how it tells busy from
             idle and how it asks it to free memory. llama-cpp (router
             mode of llama-server) and ollama are freed one model at a
-            time. custom is driven by busyCommand and freeCommand.
+            time. nixos-llm is the nixos-llm router with every provider
+            behind it, freed by as much as is missing. custom is driven
+            by busyCommand and freeCommand.
           '';
         };
         unit = mkOption {
           type = types.str;
           default = "${name}.service";
           defaultText = lib.literalExpression ''"<name>.service"'';
-          description = "The systemd unit whose processes are this service's GPU memory.";
+          description = ''
+            The systemd unit whose processes are this service's GPU
+            memory. For nixos-llm, the router's unit: the memory is in
+            its providers' units, which the router names itself.
+          '';
         };
         url = mkOption {
           type = types.nullOr types.str;
